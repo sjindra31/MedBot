@@ -16,7 +16,7 @@ from collections import defaultdict
 
 load_dotenv()
 
-# Portal notifications + Discord-authoritative rank sync + payout tools: v3.9.1
+# Portal notifications + rank sync + payouts + Leaf Community Dojo roles: v3.10.1
 # ================= CONFIG =================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID = 1439473833273856120  # text channel if needed
@@ -32,6 +32,8 @@ if not WORDPRESS_NOTIFICATION_URL and WORDPRESS_SYNC_URL:
 WORDPRESS_NOTIFICATION_ACK_URL = WORDPRESS_NOTIFICATION_URL.rstrip("/") + "/ack" if WORDPRESS_NOTIFICATION_URL else ""
 WORDPRESS_ORG_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-org" if WORDPRESS_SYNC_URL else ""
 WORDPRESS_RANK_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-ranks" if WORDPRESS_SYNC_URL else ""
+WORDPRESS_DOJO_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-dojos" if WORDPRESS_SYNC_URL else ""
+WORDPRESS_DOJO_SYNC_SECONDS = max(60, int(os.getenv("LVMC_WORDPRESS_DOJO_SYNC_SECONDS", "300") or 300))
 WORDPRESS_NOTIFICATION_POLL_SECONDS = max(30, int(os.getenv("LVMC_WORDPRESS_NOTIFICATION_POLL_SECONDS", "60") or 60))
 WORDPRESS_NOTIFICATION_CHANNEL_ID = int(os.getenv("LVMC_WORDPRESS_NOTIFICATION_CHANNEL_ID", "0") or 0)
 WORDPRESS_ORG_SYNC_SECONDS = max(60, int(os.getenv("LVMC_WORDPRESS_ORG_SYNC_SECONDS", "300") or 300))
@@ -113,7 +115,7 @@ LEADERBOARD_HEADERS = [
 # Shared job options for report submission and report editing.
 JOB_OPTIONS = [
     ("Raid / Defend", "Raid / Defend"),
-    ("Duty with LMPF", "LMPF"),
+    ("Duty with Other Orgs", "LMPF"),
     ("Healing Lowbies", "Healing Lowbies"),
     ("Rev Spar", "Rev Spar"),
     ("Escort", "Escort"),
@@ -1790,6 +1792,187 @@ async def wordpress_org_worker():
         await asyncio.sleep(WORDPRESS_ORG_SYNC_SECONDS)
 
 
+
+# ================= LEAF COMMUNITY DOJO / LORD ROLE SYNC =================
+def wordpress_dojo_configured() -> bool:
+    return bool(WORDPRESS_DOJO_URL and WORDPRESS_SYNC_SECRET)
+
+
+def wordpress_dojo_status():
+    if not wordpress_dojo_configured():
+        return {
+            "ok": False,
+            "configured": False,
+            "url": WORDPRESS_DOJO_URL or "(not configured)",
+            "error": "WordPress sync URL / secret are not fully configured.",
+        }
+    try:
+        data = _wordpress_json_request(WORDPRESS_DOJO_URL, "GET")
+        return {
+            "ok": True,
+            "configured": True,
+            "url": WORDPRESS_DOJO_URL,
+            "guild_id": str(data.get("guild_id", "") or ""),
+            "dojos": data.get("dojos", {}) if isinstance(data.get("dojos", {}), dict) else {},
+            "last_sync": data.get("last_sync", {}) if isinstance(data.get("last_sync", {}), dict) else {},
+        }
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
+        return {"ok": False, "configured": True, "url": WORDPRESS_DOJO_URL, "error": f"HTTP {e.code}: {body[:300]}"}
+    except Exception as e:
+        return {"ok": False, "configured": True, "url": WORDPRESS_DOJO_URL, "error": str(e)}
+
+
+def _dojo_member_payload(member):
+    return {
+        "discord_id": str(member.id),
+        "display_name": member.display_name,
+        "global_name": getattr(member, "global_name", None) or "",
+        "username": getattr(member, "name", None) or str(member),
+        "avatar_url": str(member.display_avatar.url) if member.display_avatar else "",
+    }
+
+
+async def sync_leaf_dojos_once():
+    """
+    Read configured Lord/Trainer roles from the Leaf Community Discord and push
+    their members to WordPress. Website accounts are not required.
+    """
+    if not wordpress_dojo_configured():
+        return {"ok": False, "skipped": True, "message": "WordPress Dojo sync is not configured."}
+
+    config = await asyncio.to_thread(wordpress_dojo_status)
+    if not config.get("ok"):
+        return {"ok": False, "message": str(config.get("error", "Could not read WordPress Dojo settings."))}
+
+    guild_id_text = str(config.get("guild_id", "") or "").strip()
+    if not guild_id_text:
+        return {
+            "ok": False,
+            "skipped": True,
+            "message": "Set the Leaf / Community Discord Guild ID in WordPress → LVMC Portal.",
+        }
+
+    try:
+        guild_id = int(guild_id_text)
+    except ValueError:
+        return {"ok": False, "message": "WordPress returned an invalid Leaf Community Discord guild ID."}
+
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        return {
+            "ok": False,
+            "message": (
+                f"MedBot is not connected to the Leaf Community Discord guild {guild_id}. "
+                "Invite the same bot application to that server and restart MedBot."
+            ),
+        }
+
+    # Ensure role.members is authoritative. The privileged Server Members Intent
+    # applies to the bot application across every guild it belongs to.
+    try:
+        if not guild.chunked:
+            await guild.chunk(cache=True)
+    except Exception as e:
+        return {
+            "ok": False,
+            "message": (
+                "Could not load Leaf Community Discord members. Enable Server Members Intent "
+                f"for MedBot in the Discord Developer Portal and restart the bot. ({e})"
+            ),
+        }
+
+    dojo_config = config.get("dojos", {})
+    payload = {"guild_id": str(guild.id), "dojos": {}}
+    configured_roles = 0
+
+    for dojo_key, dojo in dojo_config.items():
+        if not isinstance(dojo, dict):
+            continue
+
+        out = {
+            "lord": {"role_id": "", "members": []},
+            "trainers": {"role_id": "", "members": []},
+        }
+
+        lord_cfg = dojo.get("lord", {}) if isinstance(dojo.get("lord", {}), dict) else {}
+        lord_role_id = str(lord_cfg.get("role_id", "") or "").strip()
+        if lord_cfg.get("source") == "discord" and lord_role_id:
+            configured_roles += 1
+            out["lord"]["role_id"] = lord_role_id
+            try:
+                role = guild.get_role(int(lord_role_id))
+            except ValueError:
+                role = None
+            if role is not None:
+                out["lord"]["members"] = [_dojo_member_payload(m) for m in role.members]
+
+        trainer_cfg = dojo.get("trainers", {}) if isinstance(dojo.get("trainers", {}), dict) else {}
+        trainer_role_id = str(trainer_cfg.get("role_id", "") or "").strip()
+        if trainer_cfg.get("source") == "discord" and trainer_role_id:
+            configured_roles += 1
+            out["trainers"]["role_id"] = trainer_role_id
+            try:
+                role = guild.get_role(int(trainer_role_id))
+            except ValueError:
+                role = None
+            if role is not None:
+                out["trainers"]["members"] = [_dojo_member_payload(m) for m in role.members]
+
+        payload["dojos"][dojo_key] = out
+
+    if configured_roles == 0:
+        return {
+            "ok": True,
+            "skipped": True,
+            "configured_roles": 0,
+            "message": "No Dojo seats are currently set to Leaf Discord Role.",
+        }
+
+    try:
+        response = await asyncio.to_thread(
+            _wordpress_json_request,
+            WORDPRESS_DOJO_URL,
+            "POST",
+            payload,
+        )
+        warnings = response.get("warnings", []) if isinstance(response, dict) else []
+        result = {
+            "ok": True,
+            "configured_roles": configured_roles,
+            "updated": int(response.get("updated", 0) or 0) if isinstance(response, dict) else 0,
+            "warnings": warnings if isinstance(warnings, list) else [],
+            "warning_count": int(response.get("warning_count", 0) or 0) if isinstance(response, dict) else 0,
+            "guild_id": str(guild.id),
+            "guild_name": guild.name,
+            "wordpress": response,
+        }
+        print(
+            "🏯 Leaf Dojo sync:",
+            f"guild={guild.name}",
+            f"configured-roles={configured_roles}",
+            f"seat-updates={result['updated']}",
+            f"warnings={result['warning_count']}",
+        )
+        return result
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
+        return {"ok": False, "message": f"WordPress HTTP {e.code}: {body[:500]}"}
+    except Exception as e:
+        return {"ok": False, "message": str(e)}
+
+
+async def wordpress_dojo_worker():
+    while not bot.is_closed():
+        try:
+            result = await sync_leaf_dojos_once()
+            if not result.get("ok") and not result.get("skipped"):
+                print(f"⚠️ Leaf Dojo sync failed: {result.get('message','Unknown error')}")
+        except Exception as e:
+            print(f"⚠️ Leaf Dojo worker error: {e}")
+        await asyncio.sleep(WORDPRESS_DOJO_SYNC_SECONDS)
+
+
 # ================= WORDPRESS -> DISCORD NOTIFICATIONS =================
 def wordpress_notification_configured() -> bool:
     return bool(WORDPRESS_NOTIFICATION_URL and WORDPRESS_NOTIFICATION_ACK_URL and WORDPRESS_SYNC_SECRET)
@@ -1805,7 +1988,7 @@ def _wordpress_json_request(url: str, method: str = "GET", payload=None, timeout
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-LVMC-Sync-Secret": WORDPRESS_SYNC_SECRET,
-            "User-Agent": "LVMC-MedBot/3.4",
+            "User-Agent": "LVMC-MedBot/3.10.1",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1934,6 +2117,7 @@ async def wordpress_notification_worker():
 _notification_worker_task = None
 _org_worker_task = None
 _rank_worker_task = None
+_dojo_worker_task = None
 
 # ================= REPORT EDIT HELPERS =================
 def parse_report_duration_to_minutes(duration_value) -> int:
@@ -2036,6 +2220,7 @@ async def rebuild_after_report_change():
 # ================= DISCORD BOT =================
 intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True  # Required for Leaf Dojo/Lord role membership sync
 intents.members = True  # Required to sync everyone who holds the in-game Medical Corp role.
 
 bot = discord.Client(intents=intents)
@@ -2796,6 +2981,7 @@ async def medadmin_link(
         discord.app_commands.Choice(name="Website stats", value="website"),
         discord.app_commands.Choice(name="Discord ranks", value="ranks"),
         discord.app_commands.Choice(name="In-game organization", value="organization"),
+        discord.app_commands.Choice(name="Leaf Dojos / Lords", value="dojos"),
         discord.app_commands.Choice(name="Full rebuild", value="full_rebuild"),
     ]
 )
@@ -2843,6 +3029,32 @@ async def medadmin_sync(
                 )
             return
 
+        if selected == "dojos":
+            result = await sync_leaf_dojos_once()
+            if result.get("ok"):
+                if result.get("skipped"):
+                    await interaction.followup.send(
+                        "🏯 **Leaf Dojo sync checked**\n"
+                        f"{result.get('message', 'No Discord-synced Dojo roles are configured.')}"
+                    )
+                else:
+                    lines = [
+                        "🏯 **Leaf Dojo / Lord sync complete**",
+                        f"• Leaf Discord: **{result.get('guild_name', result.get('guild_id', 'Unknown'))}**",
+                        f"• Configured role mappings: **{result.get('configured_roles', 0)}**",
+                        f"• Website seat updates: **{result.get('updated', 0)}**",
+                        f"• Warnings: **{result.get('warning_count', 0)}**",
+                    ]
+                    warnings = result.get("warnings", [])
+                    if warnings:
+                        lines.append("• " + "\n• ".join(str(x) for x in warnings[:5]))
+                    await interaction.followup.send("\n".join(lines))
+            else:
+                await interaction.followup.send(
+                    f"⚠️ Leaf Dojo sync failed: {result.get('message', 'Unknown error')}"
+                )
+            return
+
         if selected == "website":
             if not wordpress_sync_configured():
                 await interaction.followup.send(
@@ -2881,6 +3093,7 @@ async def medadmin_sync(
                 website_result = await asyncio.to_thread(push_wordpress_sync)
 
             org_result = await sync_ingame_org_once()
+            dojo_result = await sync_leaf_dojos_once()
 
             lines = ["✅ **All-system sync complete**"]
             if rank_result.get("ok"):
@@ -2909,6 +3122,16 @@ async def medadmin_sync(
             else:
                 lines.append("• In-game organization: ⚠️ sync failed")
 
+            if dojo_result.get("ok"):
+                if dojo_result.get("skipped"):
+                    lines.append("• Leaf Dojos: no Discord-synced roles configured")
+                else:
+                    lines.append(
+                        f"• Leaf Dojos: **{dojo_result.get('updated', 0)} seat update(s)**"
+                    )
+            else:
+                lines.append("• Leaf Dojos: ⚠️ sync failed")
+
             await interaction.followup.send("\n".join(lines))
             return
 
@@ -2930,6 +3153,7 @@ async def medadmin_sync(
                 website_result = await asyncio.to_thread(push_wordpress_sync)
 
             org_result = await sync_ingame_org_once()
+            dojo_result = await sync_leaf_dojos_once()
 
             lines = [
                 "🛠️ **Full rebuild complete**",
@@ -2952,6 +3176,15 @@ async def medadmin_sync(
                     f"• In-game organization: **{org_result.get('count', 0)}/"
                     f"{org_result.get('max_slots', 20)}**"
                 )
+
+            if dojo_result.get("ok"):
+                lines.append(
+                    f"• Leaf Dojos: **{dojo_result.get('updated', 0)} seat update(s)**"
+                    if not dojo_result.get("skipped")
+                    else "• Leaf Dojos: no Discord-synced roles configured"
+                )
+            else:
+                lines.append("• Leaf Dojos: ⚠️ sync failed")
 
             await interaction.followup.send("\n".join(lines))
             return
@@ -3481,22 +3714,48 @@ async def report(interaction: discord.Interaction):
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
-    """Update Sheets + WordPress immediately when a Medical Corps Discord role changes."""
-    if after.guild.id != GUILD_ID:
-        return
-
+    """Immediately react to role changes in either managed Discord server."""
     if {role.id for role in before.roles} == {role.id for role in after.roles}:
         return
 
-    async def _sync_changed_member():
-        try:
-            result = await sync_discord_ranks_once(target_discord_ids={str(after.id)})
-            if result.get("ok") and result.get("changed"):
-                print(f"🎖️ Discord role change synchronized for {after}.")
-        except Exception as e:
-            print(f"⚠️ Rank sync after role change failed for {after}: {e}")
+    if after.guild.id == GUILD_ID:
+        async def _sync_changed_medic():
+            try:
+                result = await sync_discord_ranks_once(target_discord_ids={str(after.id)})
+                if result.get("ok") and result.get("changed"):
+                    print(f"🎖️ Medical Corps role change synchronized for {after}.")
+            except Exception as e:
+                print(f"⚠️ Rank sync after role change failed for {after}: {e}")
+        asyncio.create_task(_sync_changed_medic())
 
-    asyncio.create_task(_sync_changed_member())
+    if wordpress_dojo_configured():
+        async def _sync_changed_leaf_role():
+            try:
+                config = await asyncio.to_thread(wordpress_dojo_status)
+                if config.get("ok") and str(after.guild.id) == str(config.get("guild_id", "")):
+                    result = await sync_leaf_dojos_once()
+                    if result.get("ok") and not result.get("skipped"):
+                        print(f"🏯 Leaf Community role change synchronized for {after}.")
+            except Exception as e:
+                print(f"⚠️ Leaf Dojo sync after role change failed for {after}: {e}")
+        asyncio.create_task(_sync_changed_leaf_role())
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    """Clear/update Discord-synced Dojo seats when a Leaf Community member leaves."""
+    if not wordpress_dojo_configured():
+        return
+
+    async def _sync_leaf_departure():
+        try:
+            config = await asyncio.to_thread(wordpress_dojo_status)
+            if config.get("ok") and str(member.guild.id) == str(config.get("guild_id", "")):
+                await sync_leaf_dojos_once()
+        except Exception as e:
+            print(f"⚠️ Leaf Dojo sync after member departure failed for {member}: {e}")
+
+    asyncio.create_task(_sync_leaf_departure())
 
 
 @bot.event
@@ -3511,7 +3770,7 @@ async def on_ready():
     print(f"Synced {len(synced)} commands to guild {GUILD_ID}")
     print(f"Logged in as {bot.user}")
 
-    global _notification_worker_task, _org_worker_task, _rank_worker_task
+    global _notification_worker_task, _org_worker_task, _rank_worker_task, _dojo_worker_task
     if wordpress_notification_configured() and (_notification_worker_task is None or _notification_worker_task.done()):
         _notification_worker_task = asyncio.create_task(wordpress_notification_worker())
         print(f"🔔 WordPress Discord notifications enabled (poll every {WORDPRESS_NOTIFICATION_POLL_SECONDS}s)")
@@ -3534,6 +3793,15 @@ async def on_ready():
         )
     elif not wordpress_rank_configured():
         print("ℹ️ Discord Medic rank sync is not configured.")
+
+    if wordpress_dojo_configured() and (_dojo_worker_task is None or _dojo_worker_task.done()):
+        _dojo_worker_task = asyncio.create_task(wordpress_dojo_worker())
+        print(
+            f"🏯 Leaf Community Dojo/Lord role sync enabled "
+            f"(every {WORDPRESS_DOJO_SYNC_SECONDS}s + immediate role-change events)"
+        )
+    elif not wordpress_dojo_configured():
+        print("ℹ️ Leaf Community Dojo/Lord role sync is not configured.")
 
 
 bot.run(DISCORD_TOKEN)
