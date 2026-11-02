@@ -2044,8 +2044,7 @@ async def leaf_lords_command(interaction: discord.Interaction):
 
         if lord_name:
             occupied += 1
-            source_note = "Discord synced" if source == "discord" else "Manual"
-            value = f"👑 **{lord_name}**\n*{source_note}*"
+            value = f"👑 **{lord_name}**"
         else:
             value = "— **Open**"
 
