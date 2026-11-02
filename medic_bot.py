@@ -16,7 +16,7 @@ from collections import defaultdict
 
 load_dotenv()
 
-# Portal notifications + rank sync + payouts + Leaf Community Dojo roles: v3.10.1
+# Portal notifications + rank sync + payouts + Leaf Community Dojo roles + /lords: v3.10.2
 # ================= CONFIG =================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID = 1439473833273856120  # text channel if needed
@@ -1973,6 +1973,91 @@ async def wordpress_dojo_worker():
         await asyncio.sleep(WORDPRESS_DOJO_SYNC_SECONDS)
 
 
+
+@discord.app_commands.command(
+    name="lords",
+    description="Show the current Leaf Village Dojo Lords",
+)
+async def leaf_lords_command(interaction: discord.Interaction):
+    """Public Leaf Community command backed by the WordPress Dojo system."""
+    await interaction.response.defer(ephemeral=False)
+
+    config = await asyncio.to_thread(wordpress_dojo_status)
+    if not config.get("ok"):
+        await interaction.followup.send(
+            "⚠️ I couldn't load the Leaf Lord roster from the website right now."
+        )
+        return
+
+    expected_guild = str(config.get("guild_id", "") or "")
+    if expected_guild and str(interaction.guild_id or "") != expected_guild:
+        await interaction.followup.send(
+            "🚫 This command is intended for the Leaf Community Discord.",
+            ephemeral=True,
+        )
+        return
+
+    dojos = config.get("dojos", {})
+    if not isinstance(dojos, dict) or not dojos:
+        await interaction.followup.send(
+            "📋 No Leaf Dojo configuration is available yet."
+        )
+        return
+
+    # Keep the website's canonical order rather than sorting alphabetically.
+    ordered_keys = [
+        "medical_chakra",
+        "medical_intellect",
+        "weapon_strength",
+        "weapon_intellect",
+        "taijutsu_strength",
+        "taijutsu_agility",
+        "fire",
+        "wind",
+        "lightning",
+        "earth",
+        "water",
+    ]
+
+    embed = discord.Embed(
+        title="🍃 Leaf Village Lords",
+        description=(
+            "Current Lords recognized by the Leaf Dojo system.\n"
+            "Seats may be synced from Leaf Discord roles or maintained manually by leadership."
+        ),
+        color=0x4FC3B3,
+    )
+
+    occupied = 0
+    total = 0
+
+    for key in ordered_keys:
+        dojo = dojos.get(key)
+        if not isinstance(dojo, dict):
+            continue
+
+        total += 1
+        label = str(dojo.get("label", key) or key)
+        lord = dojo.get("lord", {}) if isinstance(dojo.get("lord", {}), dict) else {}
+        lord_name = str(lord.get("name", "") or "").strip()
+        source = str(lord.get("source", "manual") or "manual")
+
+        if lord_name:
+            occupied += 1
+            source_note = "Discord synced" if source == "discord" else "Manual"
+            value = f"👑 **{lord_name}**\n*{source_note}*"
+        else:
+            value = "— **Open**"
+
+        embed.add_field(name=label, value=value, inline=True)
+
+    embed.set_footer(
+        text=f"{occupied}/{total} Lord seats filled • leafmedcorp.org/dojos"
+    )
+
+    await interaction.followup.send(embed=embed)
+
+
 # ================= WORDPRESS -> DISCORD NOTIFICATIONS =================
 def wordpress_notification_configured() -> bool:
     return bool(WORDPRESS_NOTIFICATION_URL and WORDPRESS_NOTIFICATION_ACK_URL and WORDPRESS_SYNC_SECRET)
@@ -1988,7 +2073,7 @@ def _wordpress_json_request(url: str, method: str = "GET", payload=None, timeout
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-LVMC-Sync-Secret": WORDPRESS_SYNC_SECRET,
-            "User-Agent": "LVMC-MedBot/3.10.1",
+            "User-Agent": "LVMC-MedBot/3.10.2",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -3768,6 +3853,25 @@ async def on_ready():
 
     synced = await tree.sync(guild=discord.Object(id=GUILD_ID))
     print(f"Synced {len(synced)} commands to guild {GUILD_ID}")
+
+    # Register Leaf-only public commands in the Leaf Community Discord.
+    # The guild ID comes from WordPress so Medical Corps and Leaf Community
+    # remain intentionally separate.
+    if wordpress_dojo_configured():
+        leaf_config = await asyncio.to_thread(wordpress_dojo_status)
+        leaf_guild_id_text = str(leaf_config.get("guild_id", "") or "").strip() if leaf_config.get("ok") else ""
+        if leaf_guild_id_text.isdigit():
+            leaf_guild_id = int(leaf_guild_id_text)
+            leaf_guild_obj = discord.Object(id=leaf_guild_id)
+
+            if tree.get_command("lords", guild=leaf_guild_obj) is None:
+                tree.add_command(leaf_lords_command, guild=leaf_guild_obj)
+
+            leaf_synced = await tree.sync(guild=leaf_guild_obj)
+            print(f"🍃 Synced {len(leaf_synced)} Leaf Community commands to guild {leaf_guild_id}")
+        else:
+            print("⚠️ Could not register /lords: Leaf Community Discord Guild ID is missing or invalid.")
+
     print(f"Logged in as {bot.user}")
 
     global _notification_worker_task, _org_worker_task, _rank_worker_task, _dojo_worker_task
