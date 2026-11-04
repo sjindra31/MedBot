@@ -16,7 +16,7 @@ from collections import defaultdict
 
 load_dotenv()
 
-# Portal notifications + rank sync + payouts + Leaf Community Dojo roles + /lords: v3.10.2
+# Portal notifications + rank sync + payouts + Leaf Dojos + voter registry: v3.11
 # ================= CONFIG =================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID = 1439473833273856120  # text channel if needed
@@ -33,6 +33,8 @@ WORDPRESS_NOTIFICATION_ACK_URL = WORDPRESS_NOTIFICATION_URL.rstrip("/") + "/ack"
 WORDPRESS_ORG_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-org" if WORDPRESS_SYNC_URL else ""
 WORDPRESS_RANK_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-ranks" if WORDPRESS_SYNC_URL else ""
 WORDPRESS_DOJO_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-dojos" if WORDPRESS_SYNC_URL else ""
+WORDPRESS_VOTER_URL = WORDPRESS_SYNC_URL.rsplit("/", 1)[0] + "/medbot-voters" if WORDPRESS_SYNC_URL else ""
+WORDPRESS_VOTER_SYNC_SECONDS = max(60, int(os.getenv("LVMC_WORDPRESS_VOTER_SYNC_SECONDS", "300") or 300))
 WORDPRESS_DOJO_SYNC_SECONDS = max(60, int(os.getenv("LVMC_WORDPRESS_DOJO_SYNC_SECONDS", "300") or 300))
 WORDPRESS_NOTIFICATION_POLL_SECONDS = max(30, int(os.getenv("LVMC_WORDPRESS_NOTIFICATION_POLL_SECONDS", "60") or 60))
 WORDPRESS_NOTIFICATION_CHANNEL_ID = int(os.getenv("LVMC_WORDPRESS_NOTIFICATION_CHANNEL_ID", "0") or 0)
@@ -2040,8 +2042,6 @@ async def leaf_lords_command(interaction: discord.Interaction):
         label = str(dojo.get("label", key) or key)
         lord = dojo.get("lord", {}) if isinstance(dojo.get("lord", {}), dict) else {}
         lord_name = str(lord.get("name", "") or "").strip()
-        source = str(lord.get("source", "manual") or "manual")
-
         if lord_name:
             occupied += 1
             value = f"👑 **{lord_name}**"
@@ -2055,6 +2055,331 @@ async def leaf_lords_command(interaction: discord.Interaction):
     )
 
     await interaction.followup.send(embed=embed)
+
+
+
+# ================= LEAF GOVERNMENT / VOTER REGISTRY =================
+def wordpress_voter_configured() -> bool:
+    return bool(WORDPRESS_VOTER_URL and WORDPRESS_SYNC_SECRET)
+
+
+def wordpress_voter_status():
+    if not wordpress_voter_configured():
+        return {"ok": False, "configured": False, "error": "WordPress voter sync is not configured."}
+    try:
+        data = _wordpress_json_request(WORDPRESS_VOTER_URL, "GET")
+        return {
+            "ok": True,
+            "configured": True,
+            "guild_id": str(data.get("guild_id", "") or ""),
+            "registration_channel_id": str(data.get("registration_channel_id", "") or ""),
+            "registered_voter_role_id": str(data.get("registered_voter_role_id", "") or ""),
+            "history_limit": int(data.get("history_limit", 250) or 250),
+            "records": data.get("records", []) if isinstance(data.get("records", []), list) else [],
+            "registered_count": int(data.get("registered_count", 0) or 0),
+            "last_sync": data.get("last_sync", {}) if isinstance(data.get("last_sync", {}), dict) else {},
+        }
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
+        return {"ok": False, "configured": True, "error": f"HTTP {e.code}: {body[:300]}"}
+    except Exception as e:
+        return {"ok": False, "configured": True, "error": str(e)}
+
+
+def _application_field(content: str, labels):
+    for label in labels:
+        match = re.search(
+            rf"(?im)^\s*{re.escape(label)}\s*:\s*(.+?)\s*$",
+            content or "",
+        )
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _consent_value(text: str):
+    value = str(text or "").strip().lower()
+    if any(x in value for x in ("✅", "☑", " yes", "yes", "true")):
+        return True
+    if any(x in value for x in ("🚫", "❌", "⛔", " no", "no", "false")):
+        return False
+    return None
+
+
+def parse_government_application_message(message: discord.Message):
+    content = message.content or ""
+    # Restrict the scanner to messages that look like the supplied Government Application template.
+    if not re.search(r"(?i)government\s+application", content):
+        return None
+    character_name = _application_field(content, ["Name"])
+    rank = _application_field(content, ["Rank"])
+    kami = _application_field(content, ["Kami of Birth", "Kami"])
+    timezone = _application_field(content, ["Timezone", "Time Zone"])
+
+    if not character_name:
+        return None
+
+    attachment_url = ""
+    for attachment in message.attachments:
+        ctype = str(getattr(attachment, "content_type", "") or "")
+        if ctype.startswith("image/") or str(attachment.filename).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            attachment_url = attachment.url
+            break
+
+    def consent(labels):
+        return _consent_value(_application_field(content, labels))
+
+    return {
+        "discord_id": str(message.author.id),
+        "display_name": member_display_name(message.author),
+        "character_name": character_name,
+        "rank": rank,
+        "kami_of_birth": kami,
+        "timezone": timezone,
+        "consent_vote": consent(["I consent to Vote", "Consent to Vote"]),
+        "consent_training": consent([
+            "I consent to a Training/Mentorship Program",
+            "I consent to Training/Mentorship Program",
+            "Consent to Training/Mentorship Program",
+        ]),
+        "consent_anbu": consent([
+            "I consent to join ANBU/12F",
+            "I consent to join ANBU / 12F",
+            "Consent to join ANBU/12F",
+        ]),
+        "consent_org_lead": consent([
+            "I consent to Org Lead/Co-Lead",
+            "I consent to Org Lead / Co-Lead",
+            "Consent to Org Lead/Co-Lead",
+        ]),
+        "consent_raid_lead": consent([
+            "I consent to Raid Lead",
+            "Consent to Raid Lead",
+        ]),
+        "message_id": str(message.id),
+        "channel_id": str(message.channel.id),
+        "message_url": message.jump_url,
+        "character_image_url": attachment_url,
+        "submitted_at": message.created_at.isoformat(),
+    }
+
+
+def _voter_member_payload(member):
+    return {
+        "discord_id": str(member.id),
+        "display_name": member.display_name,
+        "global_name": getattr(member, "global_name", None) or "",
+        "username": getattr(member, "name", None) or str(member),
+    }
+
+
+async def sync_leaf_voters_once():
+    """
+    Rebuild current voter state from:
+      1) Government Application messages in the configured Leaf channel.
+      2) Members currently holding the Registered Voter role.
+
+    The role is authoritative for current registered status.
+    """
+    if not wordpress_voter_configured():
+        return {"ok": False, "skipped": True, "message": "WordPress voter sync is not configured."}
+
+    config = await asyncio.to_thread(wordpress_voter_status)
+    if not config.get("ok"):
+        return {"ok": False, "message": str(config.get("error", "Could not read voter settings."))}
+
+    guild_id_text = config.get("guild_id", "")
+    channel_id_text = config.get("registration_channel_id", "")
+    role_id_text = config.get("registered_voter_role_id", "")
+
+    if not guild_id_text or not channel_id_text or not role_id_text:
+        return {
+            "ok": True,
+            "skipped": True,
+            "message": "Configure the voter-registration channel ID and Registered Voter role ID in WordPress → Voter Registry.",
+        }
+
+    if not (guild_id_text.isdigit() and channel_id_text.isdigit() and role_id_text.isdigit()):
+        return {"ok": False, "message": "Voter Registry contains an invalid Discord guild/channel/role ID."}
+
+    guild = bot.get_guild(int(guild_id_text))
+    if guild is None:
+        return {"ok": False, "message": f"MedBot is not connected to Leaf Community guild {guild_id_text}."}
+
+    try:
+        if not guild.chunked:
+            await guild.chunk(cache=True)
+    except Exception as e:
+        return {"ok": False, "message": f"Could not load Leaf members. Check Server Members Intent. ({e})"}
+
+    role = guild.get_role(int(role_id_text))
+    if role is None:
+        return {"ok": False, "message": f"Registered Voter role {role_id_text} was not found in the Leaf server."}
+
+    channel = guild.get_channel(int(channel_id_text))
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(int(channel_id_text))
+        except Exception:
+            channel = None
+    if channel is None or not hasattr(channel, "history"):
+        return {"ok": False, "message": f"Voter registration channel {channel_id_text} was not found or is not readable."}
+
+    applications = []
+    limit = max(25, min(1000, int(config.get("history_limit", 250) or 250)))
+    try:
+        async for message in channel.history(limit=limit, oldest_first=False):
+            if getattr(message.author, "bot", False):
+                continue
+            parsed = parse_government_application_message(message)
+            if parsed:
+                applications.append(parsed)
+    except discord.Forbidden:
+        return {"ok": False, "message": "MedBot cannot read message history in the voter-registration channel."}
+    except Exception as e:
+        return {"ok": False, "message": f"Could not scan voter applications: {e}"}
+
+    registered_members = [_voter_member_payload(m) for m in role.members if not getattr(m, "bot", False)]
+
+    payload = {
+        "guild_id": str(guild.id),
+        "applications": applications,
+        "registered_members": registered_members,
+    }
+
+    try:
+        response = await asyncio.to_thread(_wordpress_json_request, WORDPRESS_VOTER_URL, "POST", payload)
+        result = {
+            "ok": True,
+            "guild_id": str(guild.id),
+            "guild_name": guild.name,
+            "applications_seen": int(response.get("applications_seen", len(applications)) or 0),
+            "registered_seen": int(response.get("registered_seen", len(registered_members)) or 0),
+            "application_updates": int(response.get("application_updates", 0) or 0),
+            "registration_updates": int(response.get("registration_updates", 0) or 0),
+            "registered_count": int(response.get("registered_count", len(registered_members)) or 0),
+        }
+        print(
+            "🗳️ Leaf voter sync:",
+            f"applications={result['applications_seen']}",
+            f"registered={result['registered_count']}",
+            f"application-updates={result['application_updates']}",
+            f"status-updates={result['registration_updates']}",
+        )
+        return result
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
+        return {"ok": False, "message": f"WordPress HTTP {e.code}: {body[:500]}"}
+    except Exception as e:
+        return {"ok": False, "message": str(e)}
+
+
+async def wordpress_voter_worker():
+    while not bot.is_closed():
+        try:
+            result = await sync_leaf_voters_once()
+            if not result.get("ok") and not result.get("skipped"):
+                print(f"⚠️ Leaf voter sync failed: {result.get('message', 'Unknown error')}")
+        except Exception as e:
+            print(f"⚠️ Leaf voter worker error: {e}")
+        await asyncio.sleep(WORDPRESS_VOTER_SYNC_SECONDS)
+
+
+@discord.app_commands.command(
+    name="voters",
+    description="Show the current Leaf Registered Voters",
+)
+async def leaf_voters_command(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=False)
+    config = await asyncio.to_thread(wordpress_voter_status)
+    if not config.get("ok"):
+        await interaction.followup.send("⚠️ I couldn't load the Leaf voter registry right now.")
+        return
+
+    expected_guild = str(config.get("guild_id", "") or "")
+    if expected_guild and str(interaction.guild_id or "") != expected_guild:
+        await interaction.followup.send("🚫 This command is intended for the Leaf Community Discord.", ephemeral=True)
+        return
+
+    registered = [r for r in config.get("records", []) if r.get("registered")]
+    registered.sort(key=lambda r: str(r.get("character_name") or r.get("display_name") or "").lower())
+
+    embed = discord.Embed(
+        title="🗳️ Leaf Registered Voters",
+        description="Current villagers holding Registered Voter status.",
+        color=0x4FC3B3,
+    )
+
+    if not registered:
+        embed.description = "No Registered Voters are currently synced."
+    else:
+        # Three columns per embed row, similar to /lords.
+        for record in registered[:25]:
+            name = str(record.get("character_name") or record.get("display_name") or "Unknown")
+            rank = str(record.get("rank") or "").strip()
+            kami = str(record.get("kami_of_birth") or "").strip()
+            details = []
+            if rank:
+                details.append(rank)
+            if kami:
+                details.append(f"Kami: {kami}")
+            value = "\n".join(details) if details else "Registered"
+            embed.add_field(name=f"✅ {name}", value=value, inline=True)
+
+        if len(registered) > 25:
+            embed.description += f"\nShowing 25 of {len(registered)} registered voters."
+
+    embed.set_footer(text=f"{len(registered)} Registered Voter{'s' if len(registered) != 1 else ''} • leafmedcorp.org/voters")
+    await interaction.followup.send(embed=embed)
+
+
+@discord.app_commands.command(
+    name="voterstatus",
+    description="Check whether you or another Leaf member is a Registered Voter",
+)
+@discord.app_commands.describe(member="Leaf member to check; leave blank to check yourself")
+async def leaf_voter_status_command(
+    interaction: discord.Interaction,
+    member: discord.Member | None = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    target = member or interaction.user
+
+    config = await asyncio.to_thread(wordpress_voter_status)
+    if not config.get("ok"):
+        await interaction.followup.send("⚠️ I couldn't load the voter registry right now.")
+        return
+
+    expected_guild = str(config.get("guild_id", "") or "")
+    if expected_guild and str(interaction.guild_id or "") != expected_guild:
+        await interaction.followup.send("🚫 This command is intended for the Leaf Community Discord.")
+        return
+
+    did = str(target.id)
+    record = next((r for r in config.get("records", []) if str(r.get("discord_id", "")) == did), None)
+    if not record:
+        await interaction.followup.send(
+            f"ℹ️ **{target.display_name}** does not currently have a tracked Government Application or Registered Voter record."
+        )
+        return
+
+    character = str(record.get("character_name") or target.display_name)
+    if record.get("registered"):
+        status = "✅ **Registered Voter**"
+    elif record.get("applied"):
+        status = "🕒 **Application tracked — awaiting Registered Voter role**"
+    else:
+        status = "❌ **Not currently registered**"
+
+    lines = [f"**{character}**", status]
+    if record.get("rank"):
+        lines.append(f"Rank: **{record['rank']}**")
+    if record.get("kami_of_birth"):
+        lines.append(f"Kami of Birth: **{record['kami_of_birth']}**")
+    if record.get("application_url"):
+        lines.append(f"[Open Government Application]({record['application_url']})")
+
+    await interaction.followup.send("\n".join(lines))
 
 
 # ================= WORDPRESS -> DISCORD NOTIFICATIONS =================
@@ -2072,7 +2397,7 @@ def _wordpress_json_request(url: str, method: str = "GET", payload=None, timeout
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-LVMC-Sync-Secret": WORDPRESS_SYNC_SECRET,
-            "User-Agent": "LVMC-MedBot/3.10.2",
+            "User-Agent": "LVMC-MedBot/3.11",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -2202,6 +2527,7 @@ _notification_worker_task = None
 _org_worker_task = None
 _rank_worker_task = None
 _dojo_worker_task = None
+_voter_worker_task = None
 
 # ================= REPORT EDIT HELPERS =================
 def parse_report_duration_to_minutes(duration_value) -> int:
@@ -3066,6 +3392,7 @@ async def medadmin_link(
         discord.app_commands.Choice(name="Discord ranks", value="ranks"),
         discord.app_commands.Choice(name="In-game organization", value="organization"),
         discord.app_commands.Choice(name="Leaf Dojos / Lords", value="dojos"),
+        discord.app_commands.Choice(name="Leaf Voter Registry", value="voters"),
         discord.app_commands.Choice(name="Full rebuild", value="full_rebuild"),
     ]
 )
@@ -3137,6 +3464,23 @@ async def medadmin_sync(
                 await interaction.followup.send(
                     f"⚠️ Leaf Dojo sync failed: {result.get('message', 'Unknown error')}"
                 )
+            return
+
+        if selected == "voters":
+            result = await sync_leaf_voters_once()
+            if result.get("ok"):
+                if result.get("skipped"):
+                    await interaction.followup.send(f"🗳️ **Leaf voter sync checked**\n{result.get('message','Not configured.')}")
+                else:
+                    await interaction.followup.send(
+                        "🗳️ **Leaf voter registry sync complete**\n"
+                        f"• Applications seen: **{result.get('applications_seen',0)}**\n"
+                        f"• Registered voters: **{result.get('registered_count',0)}**\n"
+                        f"• Application updates: **{result.get('application_updates',0)}**\n"
+                        f"• Registration updates: **{result.get('registration_updates',0)}**"
+                    )
+            else:
+                await interaction.followup.send(f"⚠️ Leaf voter sync failed: {result.get('message','Unknown error')}")
             return
 
         if selected == "website":
@@ -3820,6 +4164,9 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                     result = await sync_leaf_dojos_once()
                     if result.get("ok") and not result.get("skipped"):
                         print(f"🏯 Leaf Community role change synchronized for {after}.")
+                    voter_result = await sync_leaf_voters_once()
+                    if voter_result.get("ok") and not voter_result.get("skipped"):
+                        print(f"🗳️ Leaf voter role change synchronized for {after}.")
             except Exception as e:
                 print(f"⚠️ Leaf Dojo sync after role change failed for {after}: {e}")
         asyncio.create_task(_sync_changed_leaf_role())
@@ -3836,10 +4183,33 @@ async def on_member_remove(member: discord.Member):
             config = await asyncio.to_thread(wordpress_dojo_status)
             if config.get("ok") and str(member.guild.id) == str(config.get("guild_id", "")):
                 await sync_leaf_dojos_once()
+                await sync_leaf_voters_once()
         except Exception as e:
             print(f"⚠️ Leaf Dojo sync after member departure failed for {member}: {e}")
 
     asyncio.create_task(_sync_leaf_departure())
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    """Immediately capture new Government Applications in the configured Leaf channel."""
+    if message.author.bot or not message.guild or not wordpress_voter_configured():
+        return
+
+    try:
+        config = await asyncio.to_thread(wordpress_voter_status)
+        if not config.get("ok"):
+            return
+        if str(message.guild.id) != str(config.get("guild_id", "")):
+            return
+        if str(message.channel.id) != str(config.get("registration_channel_id", "")):
+            return
+        if parse_government_application_message(message):
+            result = await sync_leaf_voters_once()
+            if result.get("ok") and not result.get("skipped"):
+                print(f"🗳️ Government Application captured from {message.author}.")
+    except Exception as e:
+        print(f"⚠️ Voter sync after application message failed: {e}")
 
 
 @bot.event
@@ -3865,6 +4235,10 @@ async def on_ready():
 
             if tree.get_command("lords", guild=leaf_guild_obj) is None:
                 tree.add_command(leaf_lords_command, guild=leaf_guild_obj)
+            if tree.get_command("voters", guild=leaf_guild_obj) is None:
+                tree.add_command(leaf_voters_command, guild=leaf_guild_obj)
+            if tree.get_command("voterstatus", guild=leaf_guild_obj) is None:
+                tree.add_command(leaf_voter_status_command, guild=leaf_guild_obj)
 
             leaf_synced = await tree.sync(guild=leaf_guild_obj)
             print(f"🍃 Synced {len(leaf_synced)} Leaf Community commands to guild {leaf_guild_id}")
@@ -3873,7 +4247,7 @@ async def on_ready():
 
     print(f"Logged in as {bot.user}")
 
-    global _notification_worker_task, _org_worker_task, _rank_worker_task, _dojo_worker_task
+    global _notification_worker_task, _org_worker_task, _rank_worker_task, _dojo_worker_task, _voter_worker_task
     if wordpress_notification_configured() and (_notification_worker_task is None or _notification_worker_task.done()):
         _notification_worker_task = asyncio.create_task(wordpress_notification_worker())
         print(f"🔔 WordPress Discord notifications enabled (poll every {WORDPRESS_NOTIFICATION_POLL_SECONDS}s)")
@@ -3905,6 +4279,15 @@ async def on_ready():
         )
     elif not wordpress_dojo_configured():
         print("ℹ️ Leaf Community Dojo/Lord role sync is not configured.")
+
+    if wordpress_voter_configured() and (_voter_worker_task is None or _voter_worker_task.done()):
+        _voter_worker_task = asyncio.create_task(wordpress_voter_worker())
+        print(
+            f"🗳️ Leaf voter registry sync enabled "
+            f"(every {WORDPRESS_VOTER_SYNC_SECONDS}s + immediate application/role events)"
+        )
+    elif not wordpress_voter_configured():
+        print("ℹ️ Leaf voter registry sync is not configured.")
 
 
 bot.run(DISCORD_TOKEN)
