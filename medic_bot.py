@@ -692,6 +692,40 @@ def calculate_monthly_payout_snapshot(year: int, month: int) -> dict:
 
 
 # ================= POINT CALCULATOR =================
+def is_duty_job(name: str) -> bool:
+    name = name.lower().strip()
+    return "criminal" in name or "lmpf" in name or name == "duty with other orgs"
+
+
+def repair_duty_points():
+    """Correct only duty rows before rebuilding summaries. Preserve formulas."""
+    rows = SHEET.get_all_values(value_render_option="FORMULA")
+    if not rows or rows[0][:7] != REPORT_HEADERS[:7]:
+        raise ValueError("Unexpected report columns. Check the report headers.")
+    changes = []
+    skipped = 0
+    for i, row in enumerate(rows[1:], 2):
+        if len(row) < 3 or not is_duty_job(str(row[2])):
+            continue
+        points, count, names = (list(row[4:7]) + [""] * 3)[:3]
+        raw = str(count).strip()
+        names = str(names).strip()
+        # Older submissions stored a typed count as one participant.
+        if raw in ("", "1") and names.isdecimal():
+            raw = names
+        if not raw.isdecimal() or str(points).startswith("=") or str(names).startswith("="):
+            skipped += 1
+            continue
+        clients = int(raw)
+        expected = calculate_points(str(row[2]), 0, clients)
+        if str(points) != str(expected) or str(count) != str(clients):
+            changes.append({"range": f"E{i}:F{i}", "values": [[expected, clients]]})
+    if changes:
+        SHEET.batch_update(changes, raw=True)
+        invalidate_raw_cache()
+    return len(changes), skipped
+
+
 def calculate_points(job_name: str, duration: int, clients: int) -> int:
     job_name = job_name.lower().strip()
 
@@ -709,8 +743,8 @@ def calculate_points(job_name: str, duration: int, clients: int) -> int:
 
     if "raid" in job_name or "defend" in job_name:
         return 5 + 4 * (duration // 15)
-    if "criminal" in job_name or "lmpf" in job_name:
-        return 3
+    if is_duty_job(job_name):
+        return clients * 3
     if "healing" in job_name or "lowbie" in job_name or "farm" in job_name:
         return clients + (duration // 15)
     if "rev" in job_name or "spar" in job_name:
@@ -1088,7 +1122,7 @@ def update_master_log():
             if "raid" in job_name or "defend" in job_name:
                 hours_by_type[key]["Raid"] += job_hours
                 counts_by_type[key]["Raid/Defense"] += 1
-            elif "lmpf" in job_name:
+            elif is_duty_job(job_name):
                 hours_by_type[key]["LMPF"] += job_hours
             elif "healing" in job_name or "lowbie" in job_name:
                 hours_by_type[key]["Healing"] += job_hours
@@ -3572,6 +3606,7 @@ async def medadmin_sync(
                 )
                 return
 
+            corrected, skipped = await asyncio.to_thread(repair_duty_points)
             await asyncio.to_thread(get_raw_records_cached, True)
             master_updated = bool(await asyncio.to_thread(update_master_log))
             await asyncio.to_thread(update_all_leaderboards)
@@ -3585,6 +3620,7 @@ async def medadmin_sync(
 
             lines = [
                 "🛠️ **Full rebuild complete**",
+                f"• Duty reports corrected: **{corrected}** · Check manually: **{skipped}**",
                 f"• Master Log rebuilt: **{'Yes' if master_updated else 'No changes / safely skipped'}**",
                 "• Monthly leaderboard sheets rebuilt: **Yes**",
             ]
@@ -3986,7 +4022,7 @@ async def report(interaction: discord.Interaction):
                     placeholder="5:00 pm - 6:00 pm",
                 )
                 clients = discord.ui.TextInput(
-                    label="Clients (Separate by ,)",
+                    label="Kill count or comma-separated names" if is_duty_job(job_type) else "Clients (Separate by ,)",
                     placeholder="Example: PlayerOne, PlayerTwo",
                 )
                 description = discord.ui.TextInput(
@@ -4013,7 +4049,9 @@ async def report(interaction: discord.Interaction):
                     try:
                         await modal_interaction.response.defer(ephemeral=True)
 
-                        clients_list = [p.strip() for p in split_names(self.clients.value)]
+                        raw_clients = self.clients.value.strip()
+                        clients_list = split_names(raw_clients)
+                        client_count = int(raw_clients) if is_duty_job(job_type) and raw_clients.isdecimal() else len(clients_list)
                         date_obj = (
                             self.parse_date(self.date.value)
                             if self.date.value.strip()
@@ -4050,12 +4088,12 @@ async def report(interaction: discord.Interaction):
                             end_dt += timedelta(days=1)
 
                         duration = int((end_dt - start_dt).total_seconds() // 60)
-                        points = calculate_points(job_type, duration, len(clients_list))
+                        points = calculate_points(job_type, duration, client_count)
                         desc = self.description.value.strip()
 
                         embed = build_report_embed(
                             job_type, desc, date_obj, medic_list,
-                            duration, len(clients_list), points,
+                            duration, client_count, points,
                         )
                         msg = await modal_interaction.channel.send(embed=embed)
 
@@ -4068,7 +4106,7 @@ async def report(interaction: discord.Interaction):
                             job_type,
                             f"{duration} min",
                             points,
-                            len(clients_list),
+                            client_count,
                             ", ".join(clients_list),
                             desc,
                             date_obj.strftime("%m/%d/%Y"),
