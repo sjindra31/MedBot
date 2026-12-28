@@ -3399,6 +3399,251 @@ async def medic_stats_group(interaction: discord.Interaction, name: str):
     await medicstats.callback(interaction, name)
 
 
+# Resource donations: (items required per bundle, base points per bundle).
+DONATION_ROLES = {973101005203963954, 861363887462809630}
+DEFAULT_DONATION_RATES = {
+    "Grey Bear Paw": (5, 5),
+    "Hawk Feather": (5, 5),
+    "Racoon Tail": (5, 3),
+    "DNA (Cursed Hosted)": (10, 5),
+    "Big Scarab Shell": (10, 3),
+    "Brown Bear Paw": (10, 3),
+    "Snake Venom": (10, 4),
+    "Moth Wing": (10, 6),
+    "Shark Teeth": (15, 6),
+    "Leech Fangs": (15, 4),
+    "Avulsed Tooth (Arc 20 Train)": (20, 2),
+    "Dismembered Finger (Arc 20 Train)": (20, 1),
+    "Scorpion Tail": (20, 2),
+    "Snow Wolf Fur": (20, 5),
+    "Tunneler Tongues": (20, 3),
+    "Boar Tusks": (20, 3),
+    "Ant Eggs": (20, 1),
+    "Spider Egg": (60, 1),
+    "Cocoon (Larva)": (60, 1),
+    "Dragonfly Wings": (60, 2),
+}
+
+
+DONATION_TAB = "Donation Values"
+DONATION_COLUMNS = ["Item Name", "Required Quantity", "Points", "Enabled"]
+
+
+def load_donation_rates():
+    """Only seed a newly created tab. Never replace a leader's existing rows."""
+    try:
+        ws = SS.worksheet(DONATION_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = SS.add_worksheet(title=DONATION_TAB, rows=500, cols=4)
+        rows = [DONATION_COLUMNS] + [[name, size, bp, True]
+                                    for name, (size, bp) in DEFAULT_DONATION_RATES.items()]
+        ws.update(range_name="A1:D" + str(len(rows)), values=rows, raw=True)
+    else:
+        rows = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    if not rows or rows[0][:4] != DONATION_COLUMNS:
+        raise ValueError("Donation Values needs these headers in A1:D1 — " + ", ".join(DONATION_COLUMNS))
+    rates, seen = {}, set()
+    for number, row in enumerate(rows[1:], 2):
+        name, size, bp, enabled = ([str(x).strip() for x in row[:4]] + [""] * 4)[:4]
+        if not any((name, size, bp, enabled)) or enabled.upper() == "FALSE":
+            continue
+        if enabled.upper() != "TRUE":
+            raise ValueError(f"Donation Values row {number} needs TRUE or FALSE in Enabled.")
+        if not name or len(name) > 100 or not name.isprintable() or name.casefold() in seen:
+            raise ValueError(f"Donation Values row {number} needs a unique item name of 1–100 printable characters.")
+        if not all(x.isdecimal() and 0 < int(x) <= 999999999999 for x in (size, bp)):
+            raise ValueError(f"Donation Values row {number} needs positive whole numbers for quantity and points (up to 12 digits).")
+        seen.add(name.casefold())
+        rates[name] = (int(size), int(bp))
+    return rates
+
+
+async def current_donation_rates(interaction):
+    try:
+        return await asyncio.to_thread(load_donation_rates)
+    except ValueError as exc:
+        message = str(exc)
+    except Exception as exc:
+        print(f"Cannot read Donation Values: {exc}")
+        message = "Could not read Donation Values. Check spreadsheet access and try again."
+    await interaction.edit_original_response(content=message + " Nothing saved.", view=None)
+    return None
+
+
+def donation_allowed(i):
+    return bool(i.guild and i.guild.id == GUILD_ID and (
+        i.user.id == i.guild.owner_id or
+        any(role.id in DONATION_ROLES for role in getattr(i.user, "roles", ()))
+    ))
+
+
+def donation_summary(cart, rates):
+    lines, total = [], 0
+    for name, qty in cart.items():
+        size, rate = rates[name]
+        if qty <= 0 or qty % size:
+            raise ValueError(f"Enter {name} in multiples of {size}.")
+        points = qty // size * rate
+        total += points
+        lines.append(f"{qty} {name} = {points} BP")
+    return lines, total
+
+
+class DonationQuantity(discord.ui.Modal):
+    def __init__(self, panel, name):
+        super().__init__(title=name[:45], timeout=180)
+        self.panel, self.name = panel, name
+        size, rate = panel.rates[name]
+        self.amount = discord.ui.TextInput(
+            label="Total quantity (0 removes)", placeholder=f"{size} items = {rate} BP",
+            default=str(panel.cart.get(name, size)), max_length=12)
+        self.add_item(self.amount)
+
+    async def on_submit(self, interaction):
+        if not await self.panel.interaction_check(interaction):
+            return
+        raw = self.amount.value.strip()
+        size = self.panel.rates[self.name][0]
+        if not raw.isdecimal() or int(raw) % size:
+            await interaction.response.send_message(
+                f"Select the item again and enter a multiple of {size}, or 0 to remove it.", ephemeral=True)
+            return
+        if int(raw) and self.name not in self.panel.cart and len(self.panel.cart) >= 25:
+            await interaction.response.send_message("Confirm these 25 item types first, then start another donation.", ephemeral=True)
+            return
+        if int(raw):
+            self.panel.cart[self.name] = int(raw)
+        else:
+            self.panel.cart.pop(self.name, None)
+        self.panel.confirm.disabled = not self.panel.cart
+        await interaction.response.edit_message(content=self.panel.preview(), view=self.panel)
+
+
+class DonationPanel(discord.ui.View):
+    def __init__(self, author_id, medic, rates):
+        super().__init__(timeout=300)
+        self.author_id, self.medic = author_id, medic
+        self.cart = {}
+        self.closed = False
+        self.rates = rates
+        self.page = 0
+        if len(rates) <= 25:
+            self.remove_item(self.previous)
+            self.remove_item(self.next_page)
+        self.show_page()
+
+    def show_page(self):
+        start = self.page * 25
+        self.choose.options = [
+            discord.SelectOption(label=name, description=f"{size} items = {rate} BP")
+            for name, (size, rate) in list(self.rates.items())[start:start+25]]
+        self.choose.placeholder = f"Add or change an item ({self.page+1}/{(len(self.rates)+24)//25})"
+        self.previous.disabled = self.page == 0
+        self.next_page.disabled = start + 25 >= len(self.rates)
+
+    @discord.ui.button(label="Previous", row=2)
+    async def previous(self, interaction, button):
+        self.page = max(0, self.page - 1)
+        self.show_page()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="Next", row=2)
+    async def next_page(self, interaction, button):
+        self.page = min((len(self.rates)-1)//25, self.page + 1)
+        self.show_page()
+        await interaction.response.edit_message(view=self)
+
+    async def interaction_check(self, interaction):
+        if (self.closed or self.is_finished() or interaction.user.id != self.author_id
+                or not donation_allowed(interaction)):
+            await interaction.response.send_message("Donation closed or access denied.", ephemeral=True)
+            return False
+        return True
+
+    def preview(self):
+        lines, total = donation_summary(self.cart, self.rates)
+        return "\n".join([f"**Resource donation for {self.medic.mention}**",
+            "Select an item to set its total quantity. Enter 0 to remove it.",
+            *self.visible_lines(lines), f"**{total} base BP** before rank multiplier"])
+
+    @staticmethod
+    def visible_lines(lines):
+        return [line if len(line) <= 68 else line[:32] + "…" + line[-34:] for line in lines]
+
+    @discord.ui.select(row=0)
+    async def choose(self, interaction, select):
+        await interaction.response.send_modal(DonationQuantity(self, select.values[0]))
+
+    @discord.ui.button(label="Confirm donation", style=discord.ButtonStyle.success, disabled=True)
+    async def confirm(self, interaction, button):
+        if self.closed or not self.cart:
+            return
+        self.closed = True
+        self.stop()
+        await interaction.response.edit_message(content="Saving donation…", view=None)
+        fresh = await current_donation_rates(interaction)
+        if fresh is None:
+            return
+        if any(fresh.get(name) != self.rates[name] for name in self.cart):
+            await interaction.edit_original_response(
+                content="An item changed or was disabled. Nothing saved. Run /medadmin donate again to review current rates.")
+            return
+        now = datetime.now()
+        lines, total = donation_summary(self.cart, self.rates)
+        row = [
+            now.strftime("%m/%d/%Y %H:%M"), "'" + member_display_name(self.medic),
+            "Resource", 0, total, 0, "N/A", " | ".join(lines) + f" | {total} Total",
+            now.strftime("%m/%d/%Y"), "", f"'{interaction.user.id}", "'" + str(interaction.user),
+            "", "", serialize_medic_discord_ids([self.medic.id]),
+        ]
+        try:
+            await asyncio.to_thread(SHEET.append_row, row, value_input_option="USER_ENTERED",
+                                    table_range="A1:O1")
+        except Exception as exc:
+            print(f"Donation append failed: {exc}")
+            await interaction.edit_original_response(content="Save unconfirmed. Check Reports before retrying.")
+            return
+        invalidate_raw_cache()
+        result = f"✅ Saved for {self.medic.mention} in Reports. **{total} base BP**\n" + "\n".join(self.visible_lines(lines))
+        await interaction.edit_original_response(content=result)
+        try:
+            await asyncio.to_thread(get_raw_records_cached, True)
+            updated = await asyncio.to_thread(update_master_log)
+            await asyncio.to_thread(update_single_leaderboard, now.year, now.month)
+            if updated and wordpress_sync_configured():
+                await asyncio.to_thread(push_wordpress_sync)
+        except Exception as exc:
+            print(f"Donation refresh failed: {exc}")
+            await interaction.followup.send("Donation saved. Refresh failed. Ask an admin to run Full rebuild. Do not resubmit.", ephemeral=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self.closed = True
+        self.stop()
+        await interaction.response.edit_message(content="Donation cancelled.", view=None)
+
+
+@medadmin_group.command(name="donate", description="Record a medic's item donation in Reports")
+@discord.app_commands.describe(medic="Member who donated the items")
+async def medadmin_donate(interaction: discord.Interaction, medic: discord.Member):
+    if not donation_allowed(interaction):
+        await interaction.response.send_message(
+            "Only the Medical Director, Chief Resident or server owner can record donations.", ephemeral=True)
+        return
+    if medic.bot or len(split_names(member_display_name(medic))) != 1:
+        await interaction.response.send_message("Choose a human member with a single medic name.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    rates = await current_donation_rates(interaction)
+    if rates is None:
+        return
+    if not rates:
+        await interaction.edit_original_response(content="No enabled items. Set Enabled to TRUE in Donation Values.")
+        return
+    panel = DonationPanel(interaction.user.id, medic, rates)
+    await interaction.edit_original_response(content=panel.preview(), view=panel)
+
+
 @medadmin_group.command(name="status", description="Check portal, Discord, Sheets, and notification health")
 async def medadmin_status(interaction: discord.Interaction):
     await portalstatus.callback(interaction)
@@ -4252,6 +4497,11 @@ async def on_message(message: discord.Message):
 
 @bot.event
 async def on_ready():
+    try:
+        rates = await asyncio.to_thread(load_donation_rates)
+        print(f"Donation Values ready: {len(rates)} enabled items.")
+    except Exception as exc:
+        print(f"Could not initialize Donation Values: {exc}")
     try:
         ensure_reports_sheet_shape()
         ensure_master_sheet_shape()
