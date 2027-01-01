@@ -3481,8 +3481,8 @@ def donation_summary(cart, rates):
     lines, total = [], 0
     for name, qty in cart.items():
         size, rate = rates[name]
-        if qty <= 0 or qty % size:
-            raise ValueError(f"Enter {name} in multiples of {size}.")
+        if qty <= 0:
+            raise ValueError(f"Enter a positive quantity for {name}.")
         points = qty // size * rate
         total += points
         lines.append(f"{qty} {name} = {points} BP")
@@ -3503,10 +3503,9 @@ class DonationQuantity(discord.ui.Modal):
         if not await self.panel.interaction_check(interaction):
             return
         raw = self.amount.value.strip()
-        size = self.panel.rates[self.name][0]
-        if not raw.isdecimal() or int(raw) % size:
+        if not raw.isdecimal():
             await interaction.response.send_message(
-                f"Select the item again and enter a multiple of {size}, or 0 to remove it.", ephemeral=True)
+                "Enter a whole number of items, or 0 to remove the item.", ephemeral=True)
             return
         if int(raw) and self.name not in self.panel.cart and len(self.panel.cart) >= 25:
             await interaction.response.send_message("Confirm these 25 item types first, then start another donation.", ephemeral=True)
@@ -3563,7 +3562,7 @@ class DonationPanel(discord.ui.View):
     def preview(self):
         lines, total = donation_summary(self.cart, self.rates)
         return "\n".join([f"**Resource donation for {self.medic.mention}**",
-            "Select an item to set its total quantity. Enter 0 to remove it.",
+            "Enter the full quantity. Only complete bundles earn BP. Enter 0 to remove an item.",
             *self.visible_lines(lines), f"**{total} base BP** before rank multiplier"])
 
     @staticmethod
