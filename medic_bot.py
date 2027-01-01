@@ -3593,7 +3593,7 @@ class DonationPanel(discord.ui.View):
             now.strftime("%m/%d/%Y %H:%M"), "'" + member_display_name(self.medic),
             "Resource", 0, total, 0, "N/A", " | ".join(lines) + f" | {total} Total",
             now.strftime("%m/%d/%Y"), "", f"'{interaction.user.id}", "'" + str(interaction.user),
-            "", "", serialize_medic_discord_ids([self.medic.id]),
+            "", "", serialize_medic_discord_ids([self.medic.id]) if self.medic.id else "",
         ]
         try:
             await asyncio.to_thread(SHEET.append_row, row, value_input_option="USER_ENTERED",
@@ -3622,17 +3622,97 @@ class DonationPanel(discord.ui.View):
         await interaction.response.edit_message(content="Donation cancelled.", view=None)
 
 
-@medadmin_group.command(name="donate", description="Record a medic's item donation in Reports")
-@discord.app_commands.describe(medic="Member who donated the items")
-async def medadmin_donate(interaction: discord.Interaction, medic: discord.Member):
+class SavedDonationMedic:
+    def __init__(self, name, did):
+        self.display_name = name
+        self.id = did
+        self.mention = discord.utils.escape_markdown(discord.utils.escape_mentions(name))
+        if did:
+            self.mention += f" (ID {did})"
+
+
+def donation_directory(force=False):
+    master = get_master_records_cached(SS.worksheet("Leaf Master Medical Log"), force=force)
+    reports = get_raw_records_cached(force=force)
+    pairs = [(str(row.get("Medic") or "").strip(), clean_sheet_id(row.get("Discord ID")))
+             for row in master]
+    for row in reversed(reports):
+        pairs.extend(report_medic_pairs(row))
+    # Prefer the master name, then the newest report. Never guess between IDs.
+    linked = defaultdict(set)
+    for name, did in pairs:
+        if name and did:
+            linked[name.lower()].add(did)
+    directory = {}
+    for name, did in pairs:
+        if not name or len(split_names(name)) != 1:
+            continue
+        ids = linked[name.lower()]
+        if not did and ids:
+            if len(ids) > 1:
+                continue
+            did = next(iter(ids))
+        if did and not did.isdecimal():
+            continue
+        key = medic_identity_key(name, did)
+        directory.setdefault(key, SavedDonationMedic(name, did))
+    return directory
+
+
+async def former_medic_choices(interaction: discord.Interaction, current: str):
+    if not donation_allowed(interaction):
+        return []
+    try:
+        directory = await asyncio.wait_for(asyncio.to_thread(donation_directory), 2)
+    except Exception:
+        return []
+    query = current.strip().casefold()
+    choices = []
+    for key, person in directory.items():
+        if query not in person.display_name.casefold() and query not in person.id:
+            continue
+        if len(key) <= 100:
+            suffix = person.id or "name only"
+            choices.append(discord.app_commands.Choice(
+                name=f"{person.display_name[:70]} ({suffix})"[:100], value=key))
+        if len(choices) == 25:
+            break
+    return choices
+
+
+@medadmin_group.command(name="donate", description="Record a donation for a current or former medic")
+@discord.app_commands.describe(medic="Current server member. Leave blank for a former medic.",
+    former_medic="Search saved records by medic name or Discord ID. Leave medic blank.")
+@discord.app_commands.autocomplete(former_medic=former_medic_choices)
+async def medadmin_donate(interaction: discord.Interaction, medic: discord.Member = None,
+                          former_medic: str = None):
     if not donation_allowed(interaction):
         await interaction.response.send_message(
             "Only the Medical Director, Chief Resident or server owner can record donations.", ephemeral=True)
         return
-    if medic.bot or len(split_names(member_display_name(medic))) != 1:
+    if bool(medic) == bool(former_medic):
+        await interaction.response.send_message("Choose either medic or former_medic, one at a time.", ephemeral=True)
+        return
+    if medic and (medic.bot or len(split_names(member_display_name(medic))) != 1):
         await interaction.response.send_message("Choose a human member with a single medic name.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
+    if former_medic:
+        try:
+            directory = await asyncio.to_thread(donation_directory, True)
+        except Exception as exc:
+            print(f"Donation lookup failed: {exc}")
+            await interaction.edit_original_response(content="Could not read the master log and Reports. Nothing saved.")
+            return
+        query = former_medic.strip()
+        medic = directory.get(query)
+        if medic is None:
+            matches = [p for p in directory.values() if query and
+                       (p.display_name.casefold() == query.casefold() or p.id == query)]
+            if len(matches) != 1:
+                await interaction.edit_original_response(content="No unique match. Select a saved medic from the suggestions or enter their exact saved Discord ID.")
+                return
+            medic = matches[0]
     rates = await current_donation_rates(interaction)
     if rates is None:
         return
